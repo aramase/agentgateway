@@ -112,6 +112,8 @@ pub struct Store {
 	core_ids: Option<Vec<core_affinity::CoreId>>,
 	dynamic_ca_cert_cache: crate::DynamicCaCertCacheConfig,
 	binds: HashMap<BindKey, Arc<Bind>>,
+	// Binds whose socket failed to open; the next upsert tries again.
+	unbound_binds: HashSet<BindKey>,
 	resources: HashMap<Strng, ResourceKind>,
 
 	policies_by_key: HashMap<PolicyKey, Arc<TargetedPolicy>>,
@@ -686,6 +688,7 @@ impl Store {
 				},
 			},
 			binds: Default::default(),
+			unbound_binds: Default::default(),
 			resources: Default::default(),
 			policies_by_key: Default::default(),
 			policies_by_target: Default::default(),
@@ -918,7 +921,11 @@ impl Store {
 			// re-entry via proxy_bind can reach them.
 			debug!(bind=%key, "internal bind; not opening a listener socket");
 			None
-		} else if old_bind.is_some() && !was_internal && !address_changed {
+		} else if old_bind.is_some()
+			&& !was_internal
+			&& !address_changed
+			&& !self.unbound_binds.contains(&key)
+		{
 			None
 		} else {
 			match self.bind_listeners(bind.address) {
@@ -938,6 +945,11 @@ impl Store {
 			}
 		};
 		self.binds.insert(key.clone(), Arc::new(bind.clone()));
+		if bind_error.is_some() {
+			self.unbound_binds.insert(key.clone());
+		} else {
+			self.unbound_binds.remove(&key);
+		}
 		if let Some(listeners) = listeners {
 			let _ = self.tx.send(BindEvent::Add(bind, listeners));
 		} else if active_config_changed {
@@ -1659,6 +1671,7 @@ impl Store {
     )]
 	pub fn remove_bind(&mut self, bind: BindKey) {
 		self.binds.remove(&bind);
+		self.unbound_binds.remove(&bind);
 		let _ = self.tx.send(BindEvent::Remove(bind));
 	}
 	#[instrument(
@@ -2681,6 +2694,54 @@ mod tests {
 			matches!(events.next().await, Some(BindEvent::Add(updated, _)) if updated.address == bind.address),
 			"changing a standard bind's address should open its new listener"
 		);
+	}
+
+	#[tokio::test]
+	async fn failed_bind_is_retried_on_next_upsert() {
+		let holder = StdTcpListener::bind("127.0.0.1:0").expect("reserve an available port");
+		let mut store = Store::with_ipv6_enabled(true);
+		let mut events = store.subscribe();
+		let bind = Bind {
+			key: strng::literal!("bind/test"),
+			address: holder.local_addr().expect("holder has an address"),
+			protocol: BindProtocol::http,
+			tunnel_protocol: TunnelProtocol::Direct,
+			mode: agent::BindMode::Standard,
+		};
+
+		// The socket fails to open while the port is held, every time.
+		for _ in 0..2 {
+			store
+				.upsert_bind(bind.key.clone(), bind.clone())
+				.expect_err("bind on a held port should fail");
+		}
+
+		drop(holder);
+		store
+			.upsert_bind(bind.key.clone(), bind.clone())
+			.expect("bind should open once the port is free");
+		assert!(
+			matches!(events.next().await, Some(BindEvent::Add(added, _)) if added.key == bind.key),
+			"a bind that failed to open should open on the next upsert"
+		);
+
+		// Once open, the same bind is not opened twice.
+		store
+			.upsert_bind(bind.key.clone(), bind.clone())
+			.expect("unchanged bind");
+		store.remove_bind(bind.key.clone());
+		assert!(
+			matches!(events.next().await, Some(BindEvent::Remove(key)) if key == bind.key),
+			"an unchanged open bind should not send another event"
+		);
+
+		// Removing a bind that never opened forgets the failure.
+		let _holder = StdTcpListener::bind(bind.address).expect("hold the port again");
+		store
+			.upsert_bind(bind.key.clone(), bind.clone())
+			.expect_err("bind on a held port should fail");
+		store.remove_bind(bind.key.clone());
+		assert!(store.unbound_binds.is_empty());
 	}
 
 	#[test]
