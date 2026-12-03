@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::pin::Pin;
 use std::time::Duration;
 
 use agent_core::prelude::*;
@@ -165,6 +166,7 @@ impl LocalClient {
 			.as_ref()
 			.map(config_store::ConfigResourceStore::subscribe_changes);
 		tokio::task::spawn(async move {
+			let mut retry = ReloadRetry::new();
 			loop {
 				tokio::select! {
 					changed = watched.changed_invalidated() => {
@@ -202,7 +204,12 @@ impl LocalClient {
 						info!("config resource changed, reloading");
 						next_state = lc.reload_config_after_change(next_state).await;
 					}
+					() = retry.ready() => {
+						info!("retrying failed config reload");
+						next_state = lc.reload_config_after_change(next_state).await;
+					}
 				}
+				retry.schedule(lc.reload_failed());
 			}
 		});
 
@@ -217,6 +224,7 @@ impl LocalClient {
 			.as_ref()
 			.map(config_store::ConfigResourceStore::subscribe_changes);
 		tokio::task::spawn(async move {
+			let mut retry = ReloadRetry::new();
 			loop {
 				tokio::select! {
 					changed = resource_changes.changed() => {
@@ -239,7 +247,12 @@ impl LocalClient {
 						info!("config resource changed, reloading");
 						next_state = lc.reload_config_after_change(next_state).await;
 					}
+					() = retry.ready() => {
+						info!("retrying failed config reload");
+						next_state = lc.reload_config_after_change(next_state).await;
+					}
 				}
+				retry.schedule(lc.reload_failed());
 			}
 		});
 	}
@@ -322,6 +335,57 @@ impl LocalClient {
 				error!("Failed to reload config: {}", e);
 				prev
 			},
+		}
+	}
+
+	fn reload_failed(&self) -> bool {
+		self.config.config_reload_status.last_error().is_some()
+	}
+}
+
+const RELOAD_RETRY_MIN: Duration = Duration::from_secs(1);
+const RELOAD_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Retries a failed config reload with exponential backoff.
+struct ReloadRetry {
+	delay: Option<Duration>,
+	sleep: Pin<Box<tokio::time::Sleep>>,
+	// Set when ready() fires, so the next schedule() knows it follows a retry.
+	retried: bool,
+}
+
+impl ReloadRetry {
+	fn new() -> Self {
+		Self {
+			delay: None,
+			sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
+			retried: false,
+		}
+	}
+
+	/// Resolves when a retry is due. Never resolves while the last reload succeeded.
+	async fn ready(&mut self) {
+		if self.delay.is_none() {
+			return std::future::pending().await;
+		}
+		self.sleep.as_mut().await;
+		self.retried = true;
+	}
+
+	/// Arms the next retry after a reload. A failed retry doubles the delay;
+	/// any other failed reload starts again from the minimum.
+	fn schedule(&mut self, failed: bool) {
+		let retried = std::mem::take(&mut self.retried);
+		self.delay = match self.delay {
+			_ if !failed => None,
+			Some(delay) if retried => Some((delay * 2).min(RELOAD_RETRY_MAX)),
+			_ => Some(RELOAD_RETRY_MIN),
+		};
+		if let Some(delay) = self.delay {
+			self
+				.sleep
+				.as_mut()
+				.reset(tokio::time::Instant::now() + delay);
 		}
 	}
 }
@@ -440,13 +504,15 @@ async fn watch_self_workload(
 
 #[cfg(test)]
 mod tests {
+	use std::path::PathBuf;
 	use std::sync::Arc;
 
 	use agent_core::readiness::Ready;
+	use tokio_stream::StreamExt;
 
 	use super::*;
 	use crate::ConfigSource;
-	use crate::store::{DiscoveryPreviousState, LocalWorkload, Stores};
+	use crate::store::{BindEvent, DiscoveryPreviousState, LocalWorkload, Stores};
 	use crate::types::discovery::Workload;
 
 	const TASK_NAME: &str = "self workload";
@@ -550,6 +616,269 @@ frontendPolicies:
 		})
 		.await
 		.unwrap_or_else(|_| panic!("timed out waiting for catalog model {model}"));
+	}
+
+	const TEST_JWKS: &str = r#"{"keys":[{"use":"sig","kty":"EC","kid":"XhO06x8JjWH1wwkWkyeEUxsooGEWoEdidEpwyd_hmuI","crv":"P-256","alg":"ES256","x":"XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo","y":"g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"}]}"#;
+
+	// Like local_config, plus a gateway policy that reads its JWKS from `jwks`.
+	fn local_config_with_jwks(remove_field: &str, jwks: &Path) -> String {
+		format!(
+			r#"{}
+policies:
+- name:
+    name: jwt
+    namespace: ""
+  target:
+    gateway:
+      gatewayName: gw
+      gatewayNamespace: ns
+  policy:
+    jwtAuth:
+      issuer: agentgateway.dev
+      audiences: [test.agentgateway.dev]
+      jwks:
+        file: {}
+"#,
+			local_config(remove_field),
+			jwks.display()
+		)
+	}
+
+	fn file_client(config: &Arc<crate::Config>, stores: &Stores, path: &Path) -> LocalClient {
+		let mut registry = prometheus_client::registry::Registry::default();
+		let client = test_client();
+		LocalClient {
+			config: config.clone(),
+			cfg: ConfigSource::File(path.to_path_buf()),
+			config_resource_store: None,
+			model_catalog: crate::llm::catalog::ModelCatalog::empty(),
+			stores: stores.clone(),
+			resource_manager: crate::resource_manager::ResourceManager::new(client.clone()).unwrap(),
+			client,
+			gateway: config.gateway(),
+			metrics: Arc::new(agent_xds::Metrics::new(&mut registry)),
+		}
+	}
+
+	// Starts a file-watching client on `first` and then rewrites the config to
+	// reference a JWKS file that does not exist yet, so the reload fails.
+	async fn start_with_failed_reload(
+		dir: &Path,
+	) -> (Arc<crate::Config>, Stores, LocalClient, PathBuf) {
+		let path = dir.join("config.yaml");
+		// Keep the JWKS outside the watched config directory.
+		let jwks_dir = dir.join("jwks");
+		fs_err::create_dir(&jwks_dir).unwrap();
+		let jwks = jwks_dir.join("jwks.json");
+		fs_err::tokio::write(&path, local_config("first"))
+			.await
+			.unwrap();
+
+		let mut config = test_config();
+		config.xds.local_config = Some(ConfigSource::File(path.clone()));
+		let config = Arc::new(config);
+		let stores = test_stores();
+		let local_client = file_client(&config, &stores, &path);
+		local_client.clone().run().await.unwrap();
+		wait_for_access_log_remove(&config, &stores, "first").await;
+
+		fs_err::tokio::write(&path, local_config_with_jwks("second", &jwks))
+			.await
+			.unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while config.config_reload_status.last_error().is_none() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("reload with a missing JWKS file should fail");
+		(config, stores, local_client, jwks)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn reload_retry_backoff_grows_and_resets() {
+		async fn assert_due_after(retry: &mut ReloadRetry, secs: u64) {
+			let start = tokio::time::Instant::now();
+			retry.ready().await;
+			let elapsed = start.elapsed();
+			let want = Duration::from_secs(secs);
+			assert!(
+				elapsed >= want && elapsed < want + Duration::from_millis(10),
+				"retry due after {elapsed:?}, want {want:?}"
+			);
+		}
+		let never = Duration::from_secs(3600);
+
+		let mut retry = ReloadRetry::new();
+		assert!(
+			tokio::time::timeout(never, retry.ready()).await.is_err(),
+			"no retry before any failure"
+		);
+
+		retry.schedule(true);
+		for secs in [1, 2, 4, 8, 16, 32, 60, 60] {
+			assert_due_after(&mut retry, secs).await;
+			retry.schedule(true);
+		}
+
+		// Ten minutes of persistent failure is a handful of retries, not a spin.
+		let mut retry = ReloadRetry::new();
+		retry.schedule(true);
+		let start = tokio::time::Instant::now();
+		let mut retries = 0;
+		while tokio::time::timeout_at(start + Duration::from_secs(600), retry.ready())
+			.await
+			.is_ok()
+		{
+			retries += 1;
+			retry.schedule(true);
+		}
+		// 1+2+4+8+16+32 = 63s, then one every 60s.
+		assert_eq!(retries, 14);
+
+		// A failure that was not a retry, such as after a file change, starts over.
+		retry.schedule(true);
+		assert_due_after(&mut retry, 1).await;
+		retry.schedule(true);
+		// A retry cancelled before it was due does not count as a retry.
+		assert!(
+			tokio::time::timeout(Duration::from_millis(500), retry.ready())
+				.await
+				.is_err()
+		);
+		retry.schedule(true);
+		assert_due_after(&mut retry, 1).await;
+
+		// Success stops retrying.
+		retry.schedule(false);
+		assert!(tokio::time::timeout(never, retry.ready()).await.is_err());
+		// A later failure starts again from the minimum.
+		retry.schedule(true);
+		assert_due_after(&mut retry, 1).await;
+	}
+
+	#[tokio::test]
+	async fn failed_reload_is_retried_without_file_change() {
+		let dir = tempfile::tempdir().unwrap();
+		let (config, stores, _client, jwks) = start_with_failed_reload(dir.path()).await;
+
+		// Only the dependency appears; the config file is not touched again.
+		fs_err::tokio::write(&jwks, TEST_JWKS).await.unwrap();
+		wait_for_access_log_remove(&config, &stores, "second").await;
+		assert!(config.config_reload_status.last_error().is_none());
+	}
+
+	#[tokio::test]
+	async fn failed_listener_bind_is_retried_without_file_change() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("config.yaml");
+		fs_err::tokio::write(&path, local_config("first"))
+			.await
+			.unwrap();
+		let mut config = test_config();
+		config.xds.local_config = Some(ConfigSource::File(path.clone()));
+		let config = Arc::new(config);
+		let stores = test_stores();
+		let mut events = stores.binds.write().subscribe();
+		let local_client = file_client(&config, &stores, &path);
+		local_client.run().await.unwrap();
+		wait_for_access_log_remove(&config, &stores, "first").await;
+
+		// Hold the port on the address the gateway binds, then add a listener on it.
+		let ip: std::net::IpAddr = if cfg!(target_family = "unix") && config.ipv6_enabled {
+			std::net::Ipv6Addr::UNSPECIFIED.into()
+		} else {
+			std::net::Ipv4Addr::UNSPECIFIED.into()
+		};
+		let holder = std::net::TcpListener::bind((ip, 0)).unwrap();
+		let port = holder.local_addr().unwrap().port();
+		let with_bind = format!(
+			r#"{}
+binds:
+- port: {port}
+  listeners:
+  - routes:
+    - backends:
+      - host: 127.0.0.1:1
+"#,
+			local_config("second")
+		);
+		fs_err::tokio::write(&path, with_bind).await.unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while config.config_reload_status.last_error().is_none() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("reload with a held port should fail");
+
+		// The retry at about 1s fails too while the port is held.
+		tokio::time::sleep(Duration::from_millis(1500)).await;
+		assert!(
+			config.config_reload_status.last_error().is_some(),
+			"retry must not report success while the listener is not open"
+		);
+
+		// Release the port; the next retry opens the listener without a file change.
+		drop(holder);
+		let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+			.await
+			.expect("timed out waiting for the listener to open");
+		assert!(
+			matches!(&event, Some(BindEvent::Add(bind, _)) if bind.address.port() == port),
+			"unexpected bind event {event:?}"
+		);
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while config.config_reload_status.last_error().is_some() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("successful retry should clear the reload error");
+	}
+
+	#[tokio::test]
+	async fn file_change_during_retry_backoff_reloads_immediately() {
+		let dir = tempfile::tempdir().unwrap();
+		let (config, stores, _client, _jwks) = start_with_failed_reload(dir.path()).await;
+
+		// Retries at about 1s and 3s fail; the next one is not due until about 7s.
+		tokio::time::sleep(Duration::from_millis(3500)).await;
+		assert!(config.config_reload_status.last_error().is_some());
+
+		let path = dir.path().join("config.yaml");
+		fs_err::tokio::write(&path, local_config("third"))
+			.await
+			.unwrap();
+		tokio::time::timeout(
+			Duration::from_secs(2),
+			wait_for_access_log_remove(&config, &stores, "third"),
+		)
+		.await
+		.expect("file change should reload before the next retry");
+		assert!(config.config_reload_status.last_error().is_none());
+	}
+
+	#[test]
+	fn runtime_shutdown_during_retry_backoff_is_prompt() {
+		let rt = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let (config, _stores, client, _jwks) = rt.block_on(start_with_failed_reload(dir.path()));
+		drop(client);
+
+		let start = std::time::Instant::now();
+		rt.shutdown_timeout(Duration::from_secs(10));
+		assert!(
+			start.elapsed() < Duration::from_secs(2),
+			"shutdown waited {:?}",
+			start.elapsed()
+		);
+		// The watch task, and the pending retry with it, is gone.
+		assert_eq!(Arc::strong_count(&config), 1);
 	}
 
 	#[tokio::test]
