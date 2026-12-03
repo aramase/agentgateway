@@ -971,12 +971,24 @@ fn watch_catalog_files(
 				error!("failed to reload model catalog; keeping last valid catalog: {e:#}")
 			}
 			if invalidated {
-				match crate::util::watch_files_with_options(watched.paths().to_vec(), watch_options) {
-					Ok(new_watched) => watched = new_watched,
-					Err(e) => {
-						warn!("failed to re-watch model catalog files: {e}");
-						break;
-					},
+				let paths = watched.paths().to_vec();
+				let mut failures = 0u32;
+				watched = loop {
+					match crate::util::watch_files_with_options(paths.clone(), watch_options) {
+						Ok(new_watched) => break new_watched,
+						Err(e) => {
+							error!("failed to re-watch model catalog files, retrying: {e}");
+							tokio::time::sleep(crate::util::rewatch_backoff(failures)).await;
+							failures = failures.saturating_add(1);
+						},
+					}
+				};
+				if failures > 0 {
+					info!("re-watching model catalog files");
+					// Load changes missed while the files were not watched.
+					if let Err(e) = catalog.reload().await {
+						error!("failed to reload model catalog; keeping last valid catalog: {e:#}")
+					}
 				}
 			}
 		}
@@ -1206,6 +1218,16 @@ mod tests {
 		let replacement = path.with_extension(format!("{input_rate}.tmp"));
 		write_catalog(&replacement, input_rate).await;
 		fs_err::rename(&replacement, path).unwrap();
+	}
+
+	async fn wait_for_catalog_missing(catalog: &ModelCatalog) {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while catalog.snapshot().model("openai", "my-model").is_some() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("timed out waiting for the catalog file to be dropped");
 	}
 
 	async fn wait_for_catalog_rate(catalog: &ModelCatalog, input_rate: f64) {
@@ -2170,6 +2192,61 @@ mod tests {
 
 		write_catalog(&replacement_path, "8").await;
 		wait_for_catalog_rate(&catalog, 8.0).await;
+	}
+
+	#[tokio::test]
+	async fn file_catalog_rewatch_retries_until_watch_is_armed() {
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("catalog");
+		fs_err::create_dir(&dir).unwrap();
+		let path = dir.join("catalog.json");
+		write_catalog(&path, "1").await;
+		let catalog = ModelCatalog::new(vec![ModelCatalogSource::File { file: path.clone() }])
+			.await
+			.unwrap();
+		wait_for_catalog_rate(&catalog, 1.0).await;
+
+		// Neither the file nor its directory can be watched, so re-arming fails.
+		fs_err::remove_dir_all(&dir).unwrap();
+		wait_for_catalog_missing(&catalog).await;
+		tokio::time::sleep(Duration::from_millis(200)).await;
+
+		let staged = root.path().join("staged");
+		fs_err::create_dir(&staged).unwrap();
+		write_catalog(&staged.join("catalog.json"), "2").await;
+		fs_err::rename(&staged, &dir).unwrap();
+		wait_for_catalog_rate(&catalog, 2.0).await;
+
+		replace_catalog(&path, "3").await;
+		wait_for_catalog_rate(&catalog, 3.0).await;
+	}
+
+	#[tokio::test]
+	async fn file_catalog_watch_aborts_promptly_during_rewatch_backoff() {
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("catalog");
+		fs_err::create_dir(&dir).unwrap();
+		let path = dir.join("catalog.json");
+		write_catalog(&path, "1").await;
+		let catalog = ModelCatalog::new(vec![ModelCatalogSource::File { file: path.clone() }])
+			.await
+			.unwrap();
+		wait_for_catalog_rate(&catalog, 1.0).await;
+		let watch = catalog.file_watch.lock().unwrap().clone().unwrap();
+
+		fs_err::remove_dir_all(&dir).unwrap();
+		wait_for_catalog_missing(&catalog).await;
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		assert!(!watch.is_finished(), "watch should be retrying");
+
+		catalog.replace_sources(Vec::new()).await.unwrap();
+		tokio::time::timeout(Duration::from_millis(500), async {
+			while !watch.is_finished() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("watch task should stop promptly when aborted");
 	}
 
 	#[tokio::test]

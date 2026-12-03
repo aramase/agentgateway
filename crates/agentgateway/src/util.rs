@@ -272,6 +272,13 @@ fn notify_error_reason(e: &notify::Error) -> String {
 	}
 }
 
+/// Delay before the next attempt to re-arm a file watch that has failed `failures` times.
+pub fn rewatch_backoff(failures: u32) -> Duration {
+	Duration::from_secs(1)
+		.saturating_mul(1 << failures.min(5))
+		.min(Duration::from_secs(30))
+}
+
 fn resolve_targets(paths: &[PathBuf]) -> Vec<Option<PathBuf>> {
 	paths
 		.iter()
@@ -672,5 +679,14 @@ mod tests {
 			.expect("watcher should report a symlink rotation")
 			.then_some(())
 			.expect("watcher channel should remain open");
+	}
+
+	#[test]
+	fn rewatch_backoff_doubles_up_to_cap() {
+		assert_eq!(rewatch_backoff(0), Duration::from_secs(1));
+		assert_eq!(rewatch_backoff(1), Duration::from_secs(2));
+		assert_eq!(rewatch_backoff(4), Duration::from_secs(16));
+		assert_eq!(rewatch_backoff(5), Duration::from_secs(30));
+		assert_eq!(rewatch_backoff(u32::MAX), Duration::from_secs(30));
 	}
 }

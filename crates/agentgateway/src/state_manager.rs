@@ -153,8 +153,7 @@ impl LocalClient {
 		mut next_state: PreviousState,
 	) -> anyhow::Result<()> {
 		let watch_options = crate::util::WatchFilesOptions::default().close_on_removal(true);
-		let mut watched =
-			crate::util::watch_files_with_options(vec![path.to_path_buf()], watch_options)?;
+		let watched = crate::util::watch_files_with_options(vec![path.to_path_buf()], watch_options)?;
 		info!("Watching config file: {}", path.display());
 
 		let lc: LocalClient = self.to_owned();
@@ -165,23 +164,37 @@ impl LocalClient {
 			.as_ref()
 			.map(config_store::ConfigResourceStore::subscribe_changes);
 		tokio::task::spawn(async move {
+			let mut watched = Some(watched);
+			// While the watch is not armed: when to retry, the error to report, and failed attempts.
+			let mut rearm_at: Option<tokio::time::Instant> = None;
+			let mut unwatched: Option<String> = None;
+			let mut rearm_failures = 0u32;
+			// The status last reported while unarmed, and the reload error it kept.
+			let mut reported: Option<String> = None;
+			let mut reload_error: Option<String> = None;
 			loop {
 				tokio::select! {
-					changed = watched.changed_invalidated() => {
+					changed = async {
+						match &mut watched {
+							Some(watched) => watched.changed_invalidated().await,
+							None => std::future::pending().await,
+						}
+					} => {
 						let Some(invalidated) = changed else {
 							break;
 						};
 						next_state = lc.reload_config_after_change(next_state).await;
 						if invalidated {
-							match crate::util::watch_files_with_options(vec![path.clone()], watch_options) {
-								Ok(new_watched) => watched = new_watched,
-								Err(e) => {
-									warn!("failed to re-watch config file {}: {e}", path.display());
-									break;
-								},
-							}
+							watched = None;
+							rearm_at = Some(tokio::time::Instant::now());
 						}
 					}
+					() = async {
+						match rearm_at {
+							Some(at) => tokio::time::sleep_until(at).await,
+							None => std::future::pending().await,
+						}
+					} => {}
 					changed = resource_changes.changed() => {
 						if changed.is_err() {
 							break;
@@ -202,6 +215,48 @@ impl LocalClient {
 						info!("config resource changed, reloading");
 						next_state = lc.reload_config_after_change(next_state).await;
 					}
+				}
+				if rearm_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
+					match crate::util::watch_files_with_options(vec![path.clone()], watch_options) {
+						Ok(new_watched) => {
+							watched = Some(new_watched);
+							rearm_at = None;
+							rearm_failures = 0;
+							reported = None;
+							reload_error = None;
+							if unwatched.take().is_some() {
+								info!("re-watching config file {}", path.display());
+								// Load changes missed while the file was not watched.
+								next_state = lc.reload_config_after_change(next_state).await;
+							}
+						},
+						Err(e) => {
+							error!(
+								"failed to re-watch config file {}, retrying: {e}",
+								path.display()
+							);
+							unwatched = Some(format!(
+								"config file {} is not watched: {e}",
+								path.display()
+							));
+							rearm_at =
+								Some(tokio::time::Instant::now() + crate::util::rewatch_backoff(rearm_failures));
+							rearm_failures = rearm_failures.saturating_add(1);
+						},
+					}
+				}
+				// A successful reload must not report synchronized while the file is not watched.
+				if let Some(e) = &unwatched {
+					let status = &lc.config.config_reload_status;
+					let msg = unwatched_status(
+						e,
+						status.last_error(),
+						reported.as_deref(),
+						&mut reload_error,
+					);
+					lc.metrics.config_synchronized.set(0);
+					status.record_failure(msg.clone());
+					reported = Some(msg);
 				}
 			}
 		});
@@ -323,6 +378,23 @@ impl LocalClient {
 				prev
 			},
 		}
+	}
+}
+
+/// Status text while the config file is not watched. A status that differs from `reported` was set
+/// by a reload since then, so its error (none on success) becomes `reload_error`, which is kept.
+fn unwatched_status(
+	unwatched: &str,
+	last_error: Option<String>,
+	reported: Option<&str>,
+	reload_error: &mut Option<String>,
+) -> String {
+	if last_error.as_deref() != reported {
+		*reload_error = last_error;
+	}
+	match reload_error {
+		Some(reload_error) => format!("{unwatched}; {reload_error}"),
+		None => unwatched.to_string(),
 	}
 }
 
@@ -552,6 +624,50 @@ frontendPolicies:
 		.unwrap_or_else(|_| panic!("timed out waiting for catalog model {model}"));
 	}
 
+	fn file_local_client(
+		path: &Path,
+	) -> (
+		LocalClient,
+		Arc<crate::Config>,
+		Stores,
+		Arc<agent_xds::Metrics>,
+	) {
+		let mut config = test_config();
+		config.xds.local_config = Some(ConfigSource::File(path.to_path_buf()));
+		let config = Arc::new(config);
+		let stores = test_stores();
+		let mut registry = prometheus_client::registry::Registry::default();
+		let metrics = Arc::new(agent_xds::Metrics::new(&mut registry));
+		let client = test_client();
+		let resource_manager = crate::resource_manager::ResourceManager::new(client.clone()).unwrap();
+		let local_client = LocalClient {
+			config: config.clone(),
+			cfg: ConfigSource::File(path.to_path_buf()),
+			config_resource_store: None,
+			model_catalog: crate::llm::catalog::ModelCatalog::empty(),
+			stores: stores.clone(),
+			client,
+			resource_manager,
+			gateway: config.gateway(),
+			metrics: metrics.clone(),
+		};
+		(local_client, config, stores, metrics)
+	}
+
+	async fn wait_for_unwatched_status(config: &crate::Config) {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !config
+				.config_reload_status
+				.last_error()
+				.is_some_and(|e| e.contains("is not watched"))
+			{
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("timed out waiting for the not-watched status");
+	}
+
 	#[tokio::test]
 	async fn wds_without_xds_must_not_block_readiness_forever() {
 		let mut config = test_config();
@@ -748,5 +864,117 @@ frontendPolicies:
 			.unwrap();
 		let _ = local_client.reload_config_after_change(prev).await;
 		assert!(config.config_reload_status.last_error().is_none());
+	}
+
+	#[tokio::test]
+	async fn file_config_rewatch_retries_until_watch_is_armed() {
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("config");
+		fs_err::create_dir(&dir).unwrap();
+		let path = dir.join("config.yaml");
+		fs_err::tokio::write(&path, local_config("first"))
+			.await
+			.unwrap();
+		let (local_client, config, stores, metrics) = file_local_client(&path);
+		local_client.run().await.unwrap();
+		wait_for_access_log_remove(&config, &stores, "first").await;
+
+		// Neither the file nor its directory can be watched, so re-arming fails.
+		fs_err::remove_dir_all(&dir).unwrap();
+		wait_for_unwatched_status(&config).await;
+		assert_eq!(metrics.config_synchronized.get(), 0);
+		// The failed reload of the removed file is still reported.
+		let status = config.config_reload_status.last_error().unwrap();
+		assert!(status.contains("failed to read from file"), "{status}");
+
+		// Restore the directory with new content; the retry re-arms and loads it.
+		let staged = root.path().join("staged");
+		fs_err::create_dir(&staged).unwrap();
+		fs_err::tokio::write(staged.join("config.yaml"), local_config("second"))
+			.await
+			.unwrap();
+		fs_err::rename(&staged, &dir).unwrap();
+		wait_for_access_log_remove(&config, &stores, "second").await;
+		assert!(config.config_reload_status.last_error().is_none());
+		assert_eq!(metrics.config_synchronized.get(), 1);
+
+		// The re-armed watch picks up later changes.
+		replace_config(&path, "third").await;
+		wait_for_access_log_remove(&config, &stores, "third").await;
+	}
+
+	#[test]
+	fn file_config_watch_stops_promptly_on_shutdown_during_rewatch_backoff() {
+		let rt = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(2)
+			.enable_all()
+			.build()
+			.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("config");
+		fs_err::create_dir(&dir).unwrap();
+		let path = dir.join("config.yaml");
+		fs_err::write(&path, local_config("first")).unwrap();
+		let config = rt.block_on(async {
+			let (local_client, config, stores, _) = file_local_client(&path);
+			local_client.run().await.unwrap();
+			wait_for_access_log_remove(&config, &stores, "first").await;
+			fs_err::remove_dir_all(&dir).unwrap();
+			wait_for_unwatched_status(&config).await;
+			config
+		});
+
+		let start = std::time::Instant::now();
+		rt.shutdown_timeout(Duration::from_secs(10));
+		assert!(
+			start.elapsed() < Duration::from_millis(500),
+			"shutdown waited {:?} for the re-watch backoff",
+			start.elapsed()
+		);
+		assert_eq!(
+			Arc::strong_count(&config),
+			1,
+			"watch task should be dropped on shutdown"
+		);
+	}
+
+	#[test]
+	fn unwatched_status_keeps_the_latest_reload_error() {
+		let mut reported = None;
+		let mut reload_error = None;
+		let mut pass = |watch: &str, last: Option<&str>, reported: &mut Option<String>| {
+			let msg = unwatched_status(
+				watch,
+				last.map(str::to_string),
+				reported.as_deref(),
+				&mut reload_error,
+			);
+			*reported = Some(msg.clone());
+			msg
+		};
+		// A reload failed before the first report.
+		assert_eq!(
+			pass("unwatched", Some("bad"), &mut reported),
+			"unwatched; bad"
+		);
+		// No reload since: the reported status is unchanged and not repeated.
+		let last = reported.clone();
+		assert_eq!(
+			pass("unwatched", last.as_deref(), &mut reported),
+			"unwatched; bad"
+		);
+		// A new watch error replaces the old one instead of growing the status.
+		let last = reported.clone();
+		assert_eq!(
+			pass("unwatched2", last.as_deref(), &mut reported),
+			"unwatched2; bad"
+		);
+		// A successful reload clears the reload error.
+		assert_eq!(pass("unwatched2", None, &mut reported), "unwatched2");
+		// A later failed reload is kept again.
+		assert_eq!(
+			pass("unwatched2", Some("bad2"), &mut reported),
+			"unwatched2; bad2"
+		);
 	}
 }
